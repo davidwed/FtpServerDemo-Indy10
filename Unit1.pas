@@ -85,7 +85,7 @@ type
 
     procedure TuneDataChannel(const Ctx: TIdFTPServerContext);
 
-    function OpenReadSequential(const FileName: string): TStream;
+    function OpenReadBuffered(const FileName: string): TStream;
     procedure RejectIfStopping;
   public
   end;
@@ -96,6 +96,11 @@ var
 implementation
 
 {$R *.dfm}
+
+type
+  // Access class to reach protected fields in Indy
+  TIdDataChannelAccess = class(TIdDataChannel)
+  end;
 
 ////////////////////////////////////////////////////////////////////////////////
 // Thread-safe logging
@@ -228,13 +233,9 @@ begin
   end;
 end;
 
-////////////////////////////////////////////////////////////////////////////////
-// Data-channel tuning (robust)
-////////////////////////////////////////////////////////////////////////////////
-
 procedure TForm1.TuneDataChannel(const Ctx: TIdFTPServerContext);
-var
-  BufSize: Integer;
+const
+  BufSize = 4 * 1024 * 1024;
 
   procedure TuneBinding(B: TIdSocketHandle);
   begin
@@ -245,58 +246,36 @@ var
   end;
 
 var
-  DCObj: TObject;
-  DCConn: TIdTCPConnection;
-  DCIO  : TIdIOHandlerSocket;
+  DC: TIdDataChannel;
+  Conn: TIdTCPConnection;
 begin
-  BufSize := 4 * 1024 * 1024;
-
-  TuneBinding(Ctx.Binding);
-
-  DCObj := TObject(Ctx.DataChannel);
-  if not Assigned(DCObj) then Exit;
-
-  if DCObj is TIdTCPConnection then
-  begin
-    DCConn := TIdTCPConnection(DCObj);
-    TuneBinding(DCConn.Socket.Binding);
+  DC := Ctx.DataChannel;
+  if not Assigned(DC) then
     Exit;
-  end;
 
-  if DCObj is TIdIOHandlerSocket then
-  begin
-    DCIO := TIdIOHandlerSocket(DCObj);
-    TuneBinding(DCIO.Binding);
-    DCIO.SendBufferSize := BufSize;
-    DCIO.RecvBufferSize := BufSize;
+  Conn := TIdDataChannelAccess(DC).FDataChannel;
+  if not Assigned(Conn) then
     Exit;
+
+  TuneBinding(Conn.Socket.Binding);
+
+  if Assigned(Conn.IOHandler) and (Conn.IOHandler is TIdIOHandlerSocket) then
+  begin
+    TIdIOHandlerSocket(Conn.IOHandler).SendBufferSize := BufSize;
+    TIdIOHandlerSocket(Conn.IOHandler).RecvBufferSize := BufSize;
   end;
 end;
 
 ////////////////////////////////////////////////////////////////////////////////
-// Sequential read (Windows read-ahead)
+// Buffered read
 ////////////////////////////////////////////////////////////////////////////////
 
-function TForm1.OpenReadSequential(const FileName: string): TStream;
-var
-  H: THandle;
+function TForm1.OpenReadBuffered(const FileName: string): TStream;
+const
+  BufSize = 10 * 1024 * 1024;
 begin
-  H := CreateFile(PChar(FileName),
-                  GENERIC_READ,
-                  FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
-                  nil,
-                  OPEN_EXISTING,
-                  FILE_ATTRIBUTE_NORMAL or FILE_FLAG_SEQUENTIAL_SCAN,
-                  0);
-  if H = INVALID_HANDLE_VALUE then
-    raise Exception.CreateFmt('Cannot open file: %s (WinErr=%d)', [FileName, GetLastError]);
-
-  Result := THandleStream.Create(H);
+  Result := TBufferedFileStream.Create(FileName, fmOpenRead or fmShareDenyNone, BufSize);
 end;
-
-////////////////////////////////////////////////////////////////////////////////
-// Form lifecycle
-////////////////////////////////////////////////////////////////////////////////
 
 procedure TForm1.FormCreate(Sender: TObject);
 begin
@@ -328,60 +307,42 @@ begin
 end;
 
 procedure TForm1.StopButtonClick(Sender: TObject);
-var
-  L: TList;
-  Arr: array of TIdContext;
-  I: Integer;
-  T0: Cardinal;
 begin
   if not IdFTPServer1.Active then Exit;
 
   StopButton.Enabled := False;
   StartButton.Enabled := False;
-  try
-    Log('Stop requested: closing all connections...');
 
-    // 0) From now on, do not allow any new commands/connections
-    FStopping := True;
+  Log('Stop requested...');
 
-    // 1) Safely copy contexts (LOCK only for copying!)
-    L := IdFTPServer1.Contexts.LockList;
-    try
-      SetLength(Arr, L.Count);
-      for I := 0 to L.Count - 1 do
-        Arr[I] := TIdContext(L[I]);
-    finally
-      IdFTPServer1.Contexts.UnlockList;
-    end;
+  FStopping := True;
 
-    // 2) Actively close all connections (WITHOUT Active := False)
-    for I := 0 to High(Arr) do
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Err: string;
     begin
+      Err := '';
       try
-        if Assigned(Arr[I]) and Assigned(Arr[I].Connection) then
-          Arr[I].Connection.Disconnect;
+        IdFTPServer1.Active := False;
       except
+        on E: Exception do
+          Err := E.ClassName + ': ' + E.Message;
       end;
-    end;
 
-    // 3) Briefly wait until threads/contexts are really gone (max 5s)
-    T0 := GetTickCount;
-    while (IdFTPServer1.Contexts.Count > 0) and (GetTickCount - T0 < 5000) do
-    begin
-      Application.ProcessMessages;
-      Sleep(20);
-    end;
+      TThread.Queue(nil,
+        procedure
+        begin
+          if Err <> '' then
+            Log('FTP server stop error: ' + Err)
+          else
+            Log('FTP server stopped');
 
-    // 4) Now stop the listener
-    IdFTPServer1.Active := False;
-
-    Log('FTP server stopped (Contexts=' + IdFTPServer1.Contexts.Count.ToString + ')');
-  finally
-    StartButton.Enabled := True;
-    StopButton.Enabled := True;
-  end;
+          StartButton.Enabled := True;
+          StopButton.Enabled := True;
+        end);
+    end).Start;
 end;
-
 
 ////////////////////////////////////////////////////////////////////////////////
 // Indy events
@@ -402,7 +363,6 @@ begin
 
   Log('Connected: ' + AContext.Binding.PeerIP);
 end;
-
 
 procedure TForm1.IdFTPServer1Disconnect(AContext: TIdContext);
 begin
@@ -573,7 +533,7 @@ begin
   if not TFile.Exists(PhysPath) then
     raise Exception.Create('File not found');
 
-  VStream := OpenReadSequential(PhysPath);
+  VStream := OpenReadBuffered(PhysPath);
 end;
 
 procedure TForm1.IdFTPServer1StoreFile(ASender: TIdFTPServerContext;
@@ -595,13 +555,12 @@ begin
     TDirectory.CreateDirectory(Dir);
 
   if AAppend and TFile.Exists(PhysPath) then
-    Mode := fmOpenReadWrite
+    Mode := fmOpenReadWrite or fmShareDenyNone
   else
-    Mode := fmCreate;
+    Mode := fmCreate or fmShareDenyNone;
 
   VStream := TFileStream.Create(PhysPath, Mode);
-  if AAppend then
-    VStream.Position := VStream.Size;
 end;
 
 end.
+
